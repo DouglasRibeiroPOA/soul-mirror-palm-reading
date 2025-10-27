@@ -49,6 +49,40 @@
       ]
     },
     {
+      "name": "verifyEmail",
+      "title": "Verify your email",
+      "elements": [
+        {
+          "type": "html",
+          "name": "otpIntro",
+          "html": "<p>We’ve sent a 6-digit code to your email. Enter it below to continue.</p>"
+        },
+        {
+          "type": "text",
+          "name": "otpCode",
+          "title": "Verification code",
+          "inputType": "tel",
+          "maxLength": 6,
+          "isRequired": true,
+          "validators": [
+            {
+              "type": "numeric"
+            },
+            {
+              "type": "text",
+              "minLength": 6,
+              "maxLength": 6
+            }
+          ]
+        },
+        {
+          "type": "html",
+          "name": "otpActions",
+          "html": "<button type='button' id='otpResend' class='sv-btn'>Resend code</button> <span id='otpTimer' style='margin-left:8px;'></span><div id='otpError' style='color:#c00;margin-top:8px;display:none;'></div><div id='otpOk' style='color:#0a0;margin-top:8px;display:none;'>Verified! You can continue.</div>"
+        }
+      ]
+    },
+    {
       "name": "image_capture",
       "elements": [
         {

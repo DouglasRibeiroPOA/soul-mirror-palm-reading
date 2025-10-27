@@ -11,80 +11,114 @@ class HAI_MailerLite_Handler
         $this->group_id = get_option('hai_mailerlite_group_id');
     }
 
-    public static function sync_user($name, $email, $uuid)
-    {
+public static function sync_user($name, $email, $uuid)
+{
+    try {
+        $email = strtolower(trim((string)$email));
+        $name  = trim((string)$name);
+        $uuid  = trim((string)$uuid);
+
+        if ($email === '' || !is_email($email)) {
+            error_log("[MailerLite] Invalid email supplied to sync_user: {$email}");
+            return ['success' => false, 'step' => 'input_validation', 'message' => 'Invalid email'];
+        }
+
         $api_key  = get_option('hai_mailerlite_api_key');
         $group_id = get_option('hai_mailerlite_group_id');
 
         if (!$api_key || !$group_id) {
-            error_log("[MailerLite] ❌ Missing API key or group ID");
+            error_log("[MailerLite] Missing API key or group ID");
             return ['success' => false, 'step' => 'config_check', 'message' => 'Missing MailerLite configuration'];
         }
 
-        error_log("🔄 [MailerLite] Starting sync for: $email");
+        error_log("[MailerLite] sync_user start | email={$email}, name={$name}, uuid={$uuid}, group={$group_id}");
 
+        // Step A: Fetch subscriber
         $subscriber = self::get_subscriber($email);
-        error_log("📨 [MailerLite] Subscriber fetched: " . print_r($subscriber, true));
+        $status_code = $subscriber['status_code'] ?? null;
 
-        // ✅ STEP 0: Subscriber doesn't exist → Create new
-        if (isset($subscriber['status_code']) && $subscriber['status_code'] === 404) {
-            error_log("🆕 [MailerLite] Subscriber not found (404). Creating...");
-            $result = self::create_subscriber($email, $name, $uuid, $group_id);
-            $result['step'] = 'created_new';
-            return $result;
-        }
+        if ($status_code === 404) {
+            error_log("[MailerLite] Subscriber not found (404). Creating new and adding to group {$group_id}");
+            $created = self::create_subscriber($email, $name, $uuid, $group_id);
+            error_log("[MailerLite] Create result: " . print_r($created, true));
 
-        // ✅ STEP 1: Analyze existing subscriber
-        $status     = $subscriber['data']['status'] ?? 'unknown';
-        $groups     = array_column($subscriber['data']['groups'] ?? [], 'id');
-        $company    = $subscriber['data']['fields']['company'] ?? $uuid;
-        $is_active  = ($status === 'active');
-        $in_group   = in_array($group_id, $groups);
-
-        error_log("📊 [MailerLite] Status: $status | In Group? " . ($in_group ? 'Yes' : 'No') . " | Groups: " . implode(',', $groups));
-
-        // ✅ STEP 2: Reactivation Flow (3-step process)
-        if (!$is_active) {
-            error_log("🟡 [MailerLite] Reactivating inactive subscriber");
-
-            // Step 2.1: Remove from all groups
-            $step1 = self::update_subscriber($email, 'unsubscribed', [], $company);
-            error_log("↩️ [MailerLite] Step 1: Unsubscribed from all groups: " . print_r($step1, true));
-
-            usleep(500000); // wait 0.5s
-
-            // Step 2.2: Reactivate the subscriber (no groups yet)
-            $step2 = self::update_subscriber($email, 'active', [], $company);
-            error_log("🟢 [MailerLite] Step 2: Reactivated subscriber: " . print_r($step2, true));
-
-            usleep(500000); // wait another 0.5s
-        }
-
-        // ✅ STEP 3: Final group assignment
-        error_log("🧹 [MailerLite] Assigning subscriber to the current group only");
-        $response = self::update_subscriber($email, 'active', [$group_id], $company);
-        error_log("📦 [MailerLite] Final group assign result: " . print_r($response, true));
-
-        // ✅ Optional Final Check
-        $final_subscriber = self::get_subscriber($email);
-        error_log("🔍 [MailerLite] Final status check after sync: " . print_r($final_subscriber, true));
-
-        if ($response['success']) {
+            $ok = !empty($created['success']);
             return [
-                'success' => true,
-                'step'    => 'final_update',
-                'status'  => 'synced',
-                'company' => $company,
+                'success' => (bool)$ok,
+                'step'    => 'created_new',
+                'status'  => $ok ? 'created' : 'create_failed',
+                'details' => $created
             ];
-        } else {
+        }
+
+        if ($status_code && $status_code !== 200) {
+            error_log("[MailerLite] get_subscriber unexpected status={$status_code}");
             return [
                 'success' => false,
-                'step'    => 'final_update_failed',
-                'message' => $response['message'] ?? 'Unknown error',
-                'errors'  => $response['errors'] ?? [],
+                'step'    => 'fetch_existing',
+                'message' => 'Unexpected response fetching subscriber',
+                'details' => $subscriber
             ];
         }
+
+        // Step B: Existing subscriber
+        $data       = $subscriber['data'] ?? [];
+        $status     = $data['status'] ?? 'unknown';
+        $groups     = array_column($data['groups'] ?? [], 'id');
+        $in_group   = in_array($group_id, $groups, true);
+        $is_active  = ($status === 'active');
+
+        $current_company = $data['fields']['company'] ?? null;
+        $desired_company = $uuid ?: ($current_company ?? '');
+
+        error_log("[MailerLite] Existing subscriber | status={$status}, in_group=" . ($in_group ? 'yes' : 'no') . ", groups=" . implode(',', $groups));
+
+        // Already synced
+        if ($is_active && $in_group && (string)$current_company === (string)$desired_company) {
+            error_log("[MailerLite] Already active, in group, and company matches. No action needed.");
+            return [
+                'success' => true,
+                'step'    => 'noop',
+                'status'  => 'already_synced'
+            ];
+        }
+
+        // Reactivate if needed
+        if (!$is_active) {
+            error_log("[MailerLite] Inactive subscriber detected. Running reactivation sequence.");
+
+            $u1 = self::update_subscriber($email, 'unsubscribed', [], $desired_company);
+            error_log("[MailerLite] Reactivation step 1 (unsubscribed): " . print_r($u1, true));
+            usleep(400000);
+
+            $u2 = self::update_subscriber($email, 'active', [], $desired_company);
+            error_log("[MailerLite] Reactivation step 2 (active): " . print_r($u2, true));
+            usleep(400000);
+        }
+
+        // Final ensure active + group assignment
+        error_log("[MailerLite] Ensuring subscriber is active and assigned to group {$group_id}");
+        $final = self::update_subscriber($email, 'active', [$group_id], $desired_company);
+        error_log("[MailerLite] Final group assignment result: " . print_r($final, true));
+
+        // Optional verification fetch
+        $check = self::get_subscriber($email);
+        error_log("[MailerLite] Post-update check: " . print_r($check, true));
+
+        $ok = !empty($final['success']);
+        return [
+            'success' => (bool)$ok,
+            'step'    => 'final_update',
+            'status'  => $ok ? 'synced' : 'final_update_failed',
+            'details' => $final
+        ];
+
+    } catch (\Throwable $e) {
+        error_log("[MailerLite] sync_user exception: " . $e->getMessage());
+        return ['success' => false, 'step' => 'exception', 'message' => $e->getMessage()];
     }
+}
+
 
 
 
